@@ -6,3 +6,6 @@ tenacity==9.1.4
 
 # Only needed if you point DATABASE_URL at Postgres instead of SQLite.
 psycopg2-binary==2.9.12
+
+# Test suite only -- not imported by the scraper or the rule engine.
+pytest==9.1.1

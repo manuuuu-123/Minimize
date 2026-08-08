@@ -1,9 +1,25 @@
 venv/
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
-# Overwritten on every Data Safety page fetch.
+# Scrape output, not source. The SQLite file is a binary that every scrape
+# rewrites end to end, so committing it stores a fresh ~850KB copy in history
+# per commit and makes every change an unreadable binary diff. Rebuild it with
+# `python -m scraper.run_scraper` instead.
+data/*.db
+data/*.db.bak
+
+# Written only when --debug-screenshot is passed.
 data_safety_debug.png
+*.debug.png
+
+# Generated reports.
+report.html
+*.report.html
+
+# Local machine settings, not project config.
+.claude/settings.local.json
 
 .env
 .idea/

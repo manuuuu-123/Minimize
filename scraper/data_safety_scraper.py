@@ -40,11 +40,23 @@ list, which is indistinguishable and quietly poisons the dataset. The parser
 now resolves the collection question explicitly and raises
 DataSafetyPageError when it can't -- see _parse_data_safety_text.
 
-KNOWN GAP: this version captures category + data type + whether it's in the
-"shared" vs "collected" block. It does NOT yet capture per-item purpose
-(e.g. "App functionality", "Analytics") or is_optional -- those live behind
-each row's "expand_more" accordion toggle, which requires clicking each row
-open. Left for a follow-up increment once this base version is confirmed.
+PURPOSE + OPTIONALITY (added after the base version was confirmed): each
+category row has an "expand_more" accordion carrying per-data-type purposes
+and an "Optional" marker. Two things make this cheaper and safer than the
+click-every-row approach originally assumed:
+
+  * The panels are ALREADY in the DOM when collapsed -- verified 17/17
+    populated on com.amazon.mShop.android.shopping without a single click.
+    So we never click anything: no click timeouts, no detached-node races,
+    and no extra seconds per app.
+  * A collapsed panel's inner_text arrives with newlines stripped
+    ("...purposeinfoName · OptionalApp functionality, Analytics"), while an
+    expanded one keeps them. Normalizing newlines away gives ONE code path
+    that parses either form -- see _parse_purpose_panel.
+
+Panels are located via aria-controls -> element id. That's semantic ARIA,
+not a build-hash class, so it's subject to the same stability reasoning as
+the text anchors above.
 
 Manual run: python -m scraper.data_safety_scraper com.whatsapp
 """
@@ -53,10 +65,16 @@ import asyncio
 import re
 import sys
 from dataclasses import dataclass, field
+from typing import Optional
 
 from playwright.async_api import async_playwright, Page
 
-from scraper.models import DataSafetyEntry, DataSafetyCategory, SecurityPractices
+from scraper.models import (
+    PURPOSE_SEPARATOR,
+    DataSafetyEntry,
+    DataSafetyCategory,
+    SecurityPractices,
+)
 
 DATA_SAFETY_URL = "https://play.google.com/store/apps/datasafety?id={package_id}&hl=en&gl={country}"
 
@@ -119,6 +137,11 @@ class DataSafetyResult:
     declared_no_sharing: bool = False
     security: SecurityPractices = field(default_factory=SecurityPractices)
 
+    # How well the purpose pass went, so a silent regression in the panel
+    # parser is visible in the run log instead of just producing None columns.
+    purpose_panels_found: int = 0
+    purpose_rows_matched: int = 0
+
 
 def _norm(line: str) -> str:
     """
@@ -161,6 +184,161 @@ def _split_data_types(line: str) -> list[str]:
     return [placeholders.get(part, part) for part in parts]
 
 
+# --------------------------------------------------------------------------
+# Purpose panels
+# --------------------------------------------------------------------------
+
+# Google's published purpose vocabulary -- a CLOSED set, which is what makes
+# the scanner below possible: a purpose list can be located inside an
+# unpunctuated run of text by looking for known names rather than by splitting.
+#
+# "Fraud prevention, security, and compliance" is the reason this can't be a
+# naive comma split: it is ONE purpose containing two commas and an "and" of
+# its own. Splitting on commas invents three purposes that don't exist, the
+# same failure mode ATOMIC_DATA_TYPES guards against for data types.
+DATA_PURPOSES = (
+    "App functionality",
+    "Analytics",
+    "Developer communications",
+    "Advertising or marketing",
+    "Fraud prevention, security, and compliance",
+    "Personalization",
+    "Account management",
+)
+
+# Longest first, so a purpose that is a prefix of another can never win.
+_PURPOSES_BY_LENGTH = tuple(sorted(DATA_PURPOSES, key=len, reverse=True))
+
+PANEL_HEADING_SHARED = "Data shared and for what purpose"
+PANEL_HEADING_COLLECTED = "Data collected and for what purpose"
+
+# The panel heading is followed by an "info" tooltip ligature before the rows.
+_PANEL_PREFIX_RE = re.compile(
+    rf"^(?:{re.escape(PANEL_HEADING_SHARED)}|{re.escape(PANEL_HEADING_COLLECTED)})\s*(?:info)?\s*"
+)
+
+# Rendered as "Photos · Optional". The dot is U+00B7; accept the near
+# neighbours Google has used elsewhere rather than depending on the exact one.
+_OPTIONAL_SUFFIX_RE = re.compile(r"\s*[·•‧∙]\s*Optional\s*$")
+
+
+@dataclass
+class PurposeRow:
+    """Per-data-type detail parsed out of one accordion panel."""
+    data_type: str
+    purposes: list[str] = field(default_factory=list)
+    is_optional: bool = False
+
+
+def _match_purpose_at(text: str, pos: int) -> str | None:
+    """The longest known purpose starting exactly at `pos`, if any."""
+    for purpose in _PURPOSES_BY_LENGTH:
+        if text.startswith(purpose, pos):
+            return purpose
+    return None
+
+
+def _parse_purpose_panel(panel_text: str) -> tuple[Optional[bool], list[PurposeRow]]:
+    """
+    Parse one accordion panel into (is_shared, rows).
+
+    is_shared is None when the panel carries neither heading, which means it
+    isn't a data-safety panel at all (the page has unrelated aria-expanded
+    widgets) -- the caller skips those rather than guessing.
+
+    Newlines are removed first so an expanded panel and a collapsed one --
+    which differ ONLY by newlines -- take the same path:
+
+        "Data collected and for what purposeinfoName · OptionalApp functionality, Analytics"
+        -> (False, [PurposeRow("Name", ["App functionality", "Analytics"], True)])
+
+    The scan alternates: text up to the next known purpose is the data type,
+    then a maximal ", "-joined run of known purposes belongs to it.
+    """
+    flat = "".join(panel_text.split("\n")).strip()
+
+    if flat.startswith(PANEL_HEADING_SHARED):
+        is_shared: Optional[bool] = True
+    elif flat.startswith(PANEL_HEADING_COLLECTED):
+        is_shared = False
+    else:
+        return None, []
+
+    body = _PANEL_PREFIX_RE.sub("", flat)
+
+    rows: list[PurposeRow] = []
+    pos = 0
+    while pos < len(body):
+        # Where does this data type's purpose list begin?
+        start = -1
+        for purpose in DATA_PURPOSES:
+            found = body.find(purpose, pos)
+            if found != -1 and (start == -1 or found < start):
+                start = found
+        if start == -1:
+            break  # no purposes left -- trailing text we can't attribute
+
+        raw_type = body[pos:start]
+
+        # Consume the ", "-joined run of purposes.
+        purposes: list[str] = []
+        cursor = start
+        while True:
+            matched = _match_purpose_at(body, cursor)
+            if matched is None:
+                break
+            purposes.append(matched)
+            cursor += len(matched)
+            # Only step over the separator if a real purpose follows it --
+            # otherwise the comma belongs to the next data type's text.
+            if body.startswith(", ", cursor) and _match_purpose_at(body, cursor + 2):
+                cursor += 2
+            else:
+                break
+
+        is_optional = bool(_OPTIONAL_SUFFIX_RE.search(raw_type))
+        data_type = _OPTIONAL_SUFFIX_RE.sub("", raw_type).strip()
+        if data_type:
+            rows.append(PurposeRow(data_type=data_type, purposes=purposes, is_optional=is_optional))
+
+        pos = cursor
+
+    return is_shared, rows
+
+
+async def _extract_purpose_panels(page: Page) -> dict[tuple[bool, str], PurposeRow]:
+    """
+    Read every accordion panel and key its rows by (is_shared, data_type).
+
+    Keying on is_shared as well as the type matters: "Device or other IDs"
+    routinely appears in BOTH the shared and collected blocks with different
+    purposes, so data_type alone would silently overwrite one with the other.
+    """
+    details: dict[tuple[bool, str], PurposeRow] = {}
+
+    for toggle in await page.query_selector_all("[aria-expanded][aria-controls]"):
+        panel_id = await toggle.get_attribute("aria-controls")
+        if not panel_id:
+            continue
+        panel = await page.query_selector(f'[id="{panel_id}"]')
+        if panel is None:
+            continue
+        text = (await panel.inner_text()) or ""
+        if not text.strip():
+            # Populated-when-collapsed is what we observed, but if Google ever
+            # switches to display:none the text vanishes -- fall back to
+            # text_content, which survives it.
+            text = (await panel.text_content()) or ""
+
+        is_shared, rows = _parse_purpose_panel(text)
+        if is_shared is None:
+            continue
+        for row in rows:
+            details[(is_shared, row.data_type)] = row
+
+    return details
+
+
 async def _dismiss_consent_if_present(page: Page) -> None:
     for label in ["Reject all", "I agree", "Accept all"]:
         btn = page.get_by_text(label, exact=True).first
@@ -173,8 +351,18 @@ async def _dismiss_consent_if_present(page: Page) -> None:
             return
 
 
-async def _fetch_page_text(package_id: str, country: str = "in", headless: bool = True) -> str:
-    """Navigates to the Data Safety page and returns its raw body text."""
+async def _fetch_page(
+    package_id: str,
+    country: str = "in",
+    headless: bool = True,
+    debug_screenshot: Optional[str] = None,
+) -> tuple[str, dict[tuple[bool, str], PurposeRow]]:
+    """
+    Navigate to the Data Safety page and return (body text, purpose details).
+
+    debug_screenshot is a path, or None to take no screenshot. It used to fire
+    unconditionally on every fetch, writing the same file 50 times a run.
+    """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=headless)
         page = await browser.new_page()
@@ -182,10 +370,12 @@ async def _fetch_page_text(package_id: str, country: str = "in", headless: bool 
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         await _dismiss_consent_if_present(page)
         await page.wait_for_timeout(1500)  # let the SPA finish rendering
-        await page.screenshot(path="data_safety_debug.png", full_page=True)
+        if debug_screenshot:
+            await page.screenshot(path=debug_screenshot, full_page=True)
         text = await page.locator("body").inner_text()
+        details = await _extract_purpose_panels(page)
         await browser.close()
-        return text
+        return text, details
 
 
 def _parse_data_safety_text(text: str) -> DataSafetyResult:
@@ -268,13 +458,42 @@ def _parse_data_safety_text(text: str) -> DataSafetyResult:
     return result
 
 
-async def fetch_data_safety(package_id: str, country: str = "in", headless: bool = True) -> DataSafetyResult:
+def _apply_purposes(
+    result: DataSafetyResult,
+    details: dict[tuple[bool, str], PurposeRow],
+) -> DataSafetyResult:
+    """
+    Attach purpose + optionality to the entries the text parser produced.
+
+    An entry with no matching panel keeps purpose=None / is_optional=None.
+    That is deliberate and is the whole reason those fields are tri-state:
+    "we never resolved this" must stay distinguishable from "the developer
+    declared no purpose" and from "the developer declared it mandatory".
+    """
+    result.purpose_panels_found = len(details)
+    for entry in result.entries:
+        row = details.get((entry.is_shared, entry.data_type))
+        if row is None:
+            continue
+        result.purpose_rows_matched += 1
+        entry.purpose = PURPOSE_SEPARATOR.join(row.purposes) if row.purposes else None
+        entry.is_optional = row.is_optional
+    return result
+
+
+async def fetch_data_safety(
+    package_id: str,
+    country: str = "in",
+    headless: bool = True,
+    debug_screenshot: Optional[str] = None,
+) -> DataSafetyResult:
     """
     Fetch and parse the Data Safety page for one app.
     Raises DataSafetyPageError if the page can't be trusted.
     """
-    text = await _fetch_page_text(package_id, country, headless)
-    return _parse_data_safety_text(text)
+    text, details = await _fetch_page(package_id, country, headless, debug_screenshot)
+    result = _parse_data_safety_text(text)
+    return _apply_purposes(result, details)
 
 
 if __name__ == "__main__":
@@ -283,7 +502,14 @@ if __name__ == "__main__":
 
     print(f"\nParsed {len(result.entries)} data safety entries for {pkg}:\n")
     for r in result.entries:
+        optional = {True: "optional", False: "required", None: "unknown"}[r.is_optional]
         print(f"  [{'SHARED' if r.is_shared else 'collected'}] {r.category.value:22s} {r.data_type}")
+        print(f"      {optional:8s} | {', '.join(r.purposes) or '(no purpose resolved)'}")
+
+    print(
+        f"\npurpose panels: {result.purpose_panels_found} rows found, "
+        f"{result.purpose_rows_matched}/{len(result.entries)} entries matched"
+    )
 
     if result.declared_no_collection:
         print("\n  declares: collects no data")

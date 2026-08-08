@@ -81,6 +81,7 @@ class AppAssessment:
     package_id: str
     title: str
     store_category: str
+    country: str = ""  # store region the snapshot came from
     concerns: list[Concern] = field(default_factory=list)
 
     def __post_init__(self) -> None:

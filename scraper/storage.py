@@ -187,9 +187,15 @@ class DataSafetyRow(Base):
     # need a migration to land.
     category: Mapped[str] = mapped_column(String(64), nullable=False)
     data_type: Mapped[str] = mapped_column(String(255), nullable=False)
-    purpose: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    # Purposes joined by models.PURPOSE_SEPARATOR. 512 rather than 255: an
+    # entry can carry all seven purposes, and one of them is 42 chars on its
+    # own ("Fraud prevention, security, and compliance").
+    purpose: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     is_shared: Mapped[bool] = mapped_column(Boolean, default=False)
-    is_optional: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Nullable for the same reason as the security columns above: NULL means
+    # optionality was never resolved for this row, which is not the same as
+    # the developer declaring the data mandatory.
+    is_optional: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True, default=None)
 
     snapshot: Mapped[Snapshot] = relationship(back_populates="data_safety")
 

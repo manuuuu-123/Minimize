@@ -111,6 +111,7 @@ class RunSummary:
     saved: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)  # (package_id, reason)
+    purpose_gaps: int = 0  # data-safety rows whose purpose panel didn't match
 
 
 async def scrape_one(
@@ -119,9 +120,15 @@ async def scrape_one(
     headless: bool = True,
     with_data_safety: bool = True,
     allow_partial: bool = False,
-) -> ScrapedApp:
+    debug_screenshot: Optional[str] = None,
+) -> tuple[ScrapedApp, DataSafetyResult]:
     """
-    Scrape one app and return an unsaved ScrapedApp.
+    Scrape one app and return (unsaved ScrapedApp, raw data-safety result).
+
+    The raw result comes back too so the caller can log how the purpose pass
+    went -- those counters describe the scrape, not the app, so they don't
+    belong on the stored snapshot.
+
     Raises if metadata fails, or if data safety fails without --allow-partial.
     """
     # fetch_app_metadata is blocking network I/O (and retries internally via
@@ -131,13 +138,18 @@ async def scrape_one(
     result = DataSafetyResult()
     if with_data_safety:
         try:
-            result = await fetch_data_safety(package_id, country=country, headless=headless)
+            result = await fetch_data_safety(
+                package_id,
+                country=country,
+                headless=headless,
+                debug_screenshot=debug_screenshot,
+            )
         except Exception as exc:
             if not allow_partial:
                 raise RuntimeError(f"data safety scrape failed: {exc}") from exc
             print(f"    [warn] data safety failed, saving metadata only: {exc}")
 
-    return ScrapedApp(
+    scraped = ScrapedApp(
         metadata=metadata,
         permissions=permissions,
         data_safety=result.entries,
@@ -145,6 +157,7 @@ async def scrape_one(
         declared_no_sharing=result.declared_no_sharing,
         security_practices=result.security,
     )
+    return scraped, result
 
 
 # --------------------------------------------------------------------------
@@ -160,6 +173,7 @@ async def run(
     allow_partial: bool = False,
     skip_recent_days: float = 0.0,
     delay: float = 2.0,
+    debug_screenshot: Optional[str] = None,
 ) -> RunSummary:
     storage.init_db()
     summary = RunSummary()
@@ -177,12 +191,13 @@ async def run(
 
         print(f"[{index}/{total}] {package_id} ...")
         try:
-            scraped = await scrape_one(
+            scraped, raw = await scrape_one(
                 package_id,
                 country=country,
                 headless=headless,
                 with_data_safety=with_data_safety,
                 allow_partial=allow_partial,
+                debug_screenshot=debug_screenshot,
             )
         except Exception as exc:
             summary.failed.append((package_id, str(exc)))
@@ -199,6 +214,13 @@ async def run(
                 notes.append("NOT encrypted in transit")
             if scraped.security_practices.can_request_deletion is False:
                 notes.append("no deletion request")
+            # A shortfall here means the panel parser matched fewer rows than
+            # the text parser found -- i.e. Google's purpose vocabulary drifted.
+            # Surface it per-app instead of leaving silent NULLs in the column.
+            unresolved = len(scraped.data_safety) - raw.purpose_rows_matched
+            if unresolved > 0:
+                notes.append(f"{unresolved} purpose(s) unresolved")
+                summary.purpose_gaps += unresolved
             suffix = f"  [{'; '.join(notes)}]" if notes else ""
             print(
                 f"    [ok] snapshot {snapshot_id} -- "
@@ -224,6 +246,13 @@ def print_summary(summary: RunSummary) -> None:
         print("\nfailures:")
         for package_id, reason in summary.failed:
             print(f"  {package_id:40s} {reason}")
+    if summary.purpose_gaps:
+        print(
+            f"\n[warn] {summary.purpose_gaps} data-safety row(s) stored without a purpose.\n"
+            "       Those rows keep purpose=NULL / is_optional=NULL rather than a guess.\n"
+            "       If this count is large, check DATA_PURPOSES in data_safety_scraper.py\n"
+            "       against the labels the Play Store is currently rendering."
+        )
     print("\ndatabase:", storage.get_database_url())
     for key, value in storage.stats().items():
         print(f"  {key:22s} {value}")
@@ -273,6 +302,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Show the browser window -- useful for debugging the data-safety parser.",
     )
+    parser.add_argument(
+        "--debug-screenshot",
+        nargs="?",
+        const="data_safety_debug.png",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Save a full-page screenshot of each Data Safety page. Off by default; "
+            "it used to fire on every fetch, overwriting one file 50 times a run."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -303,6 +343,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 allow_partial=args.allow_partial,
                 skip_recent_days=args.skip_recent,
                 delay=args.delay,
+                debug_screenshot=args.debug_screenshot,
             )
         )
     except KeyboardInterrupt:

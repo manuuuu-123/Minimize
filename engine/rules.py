@@ -6,7 +6,7 @@ and yields zero or more Concerns. Rules are deliberately independent and
 side-effect free, so they can be added, reordered or dropped without touching
 each other, and so any single line of output can be traced to exactly one rule.
 
-Two design choices worth stating up front:
+Three design choices worth stating up front:
 
 1. SHARING OUTWEIGHS COLLECTING. An app holding your phone number is ordinary;
    an app handing it to third parties is the thing users can't undo. Every
@@ -16,10 +16,21 @@ Two design choices worth stating up front:
    each bad; together they mean an irreversible disclosure, which is worse
    than the sum. A few rules fire only on those combinations.
 
+3. PURPOSE DECIDES. "Shares your precise location" and "shares your precise
+   location so it can be advertised against" are different claims, and only
+   the second is hard to defend as necessary. Purpose-aware rules require
+   advertising to be NAMED before they fire.
+
+A note on tri-state fields: is_optional and the security practices are
+Optional[bool], where None means "we never resolved this". Rules that read
+them fire only on an explicit False. Treating None as False would let a gap
+in our own scrape manufacture a finding about an app.
+
 Manual run:
     python -m engine.rules                  # ranked corpus overview
     python -m engine.rules --top 10         # worst 10 apps, full detail
     python -m engine.rules --app com.tinder # one app
+    python -m engine.rules --html out.html  # standalone HTML report
 """
 
 from __future__ import annotations
@@ -62,6 +73,32 @@ PHOTO_VIDEO_TYPES = {"Photos", "Videos"}
 # cross-referenceable across data brokers.
 IDENTITY_TYPES = {"Name", "Phone number", "Email address", "Address"}
 
+# Data whose disclosure a reasonable user would want a reason for. The union
+# of the specific sets above plus the types that are sensitive on their own.
+SENSITIVE_TYPES = (
+    SPECIAL_CATEGORY_TYPES
+    | HEALTH_TYPES
+    | MESSAGE_TYPES
+    | FINANCIAL_TYPES
+    | PHOTO_VIDEO_TYPES
+    | {
+        "Precise location",
+        "Approximate location",
+        "Contacts",
+        "Web browsing history",
+        "Voice or sound recordings",
+        "Calendar events",
+    }
+)
+
+# Purposes, as declared in each row's accordion panel. "App functionality" and
+# "Fraud prevention, security, and compliance" are the two a user implicitly
+# agrees to by installing the app at all; the rest are the developer's benefit,
+# not the user's, which is what makes them worth naming separately.
+PURPOSE_ADVERTISING = "Advertising or marketing"
+PURPOSE_ANALYTICS = "Analytics"
+PURPOSE_PERSONALIZATION = "Personalization"
+
 # Permission group -> the data-safety category that SHOULD accompany it.
 # A permission held without the matching disclosure is the "gap" signal.
 PERMISSION_TO_CATEGORY: dict[str, tuple[DataSafetyCategory, Severity]] = {
@@ -84,22 +121,40 @@ MIN_PEERS = 3
 
 @dataclass
 class CorpusBaseline:
-    """Peer statistics, so rules can judge an app against similar apps."""
-    dangerous_median_by_genre: dict[str, float]
+    """
+    Peer statistics, so rules can judge an app against similar apps.
+
+    Keyed by (country, genre), not genre alone. The same app ships different
+    permission sets per region, and a corpus is usually dominated by one store
+    -- so a single pooled median would quietly measure a US app against Indian
+    peers and report the difference as a finding about the app. Falling back
+    across regions is still better than nothing, but the fallback has to be
+    NAMED in the output rather than hidden, which is what `compared_to` does.
+    """
+    dangerous_median_by_genre: dict[tuple[str, str], float]
+    dangerous_median_by_country: dict[str, float]
     dangerous_median_overall: float
 
     @classmethod
     def build(cls, apps: Iterable[ScrapedApp]) -> "CorpusBaseline":
         apps = list(apps)
-        by_genre: dict[str, list[int]] = {}
+        by_genre: dict[tuple[str, str], list[int]] = {}
+        by_country: dict[str, list[int]] = {}
         for app in apps:
             count = _dangerous_count(app)
-            by_genre.setdefault(app.metadata.category, []).append(count)
+            key = (app.metadata.country, app.metadata.category)
+            by_genre.setdefault(key, []).append(count)
+            by_country.setdefault(app.metadata.country, []).append(count)
 
         return cls(
             dangerous_median_by_genre={
-                genre: statistics.median(counts)
-                for genre, counts in by_genre.items()
+                key: statistics.median(counts)
+                for key, counts in by_genre.items()
+                if len(counts) >= MIN_PEERS
+            },
+            dangerous_median_by_country={
+                country: statistics.median(counts)
+                for country, counts in by_country.items()
                 if len(counts) >= MIN_PEERS
             },
             dangerous_median_overall=statistics.median(
@@ -107,11 +162,23 @@ class CorpusBaseline:
             ) if apps else 0.0,
         )
 
-    def expected_dangerous(self, genre: str) -> tuple[float, str]:
-        """Returns (median, what we compared against) for honest reporting."""
-        if genre in self.dangerous_median_by_genre:
-            return self.dangerous_median_by_genre[genre], f"{genre} apps"
-        return self.dangerous_median_overall, "all apps in the corpus"
+    def expected_dangerous(self, genre: str, country: str) -> tuple[float, str]:
+        """
+        Returns (median, what we compared against) for honest reporting.
+
+        Widens the comparison group only as far as it has to, and says how far
+        it went -- so a reader can discount a finding that rests on a thin or
+        cross-region baseline.
+        """
+        exact = self.dangerous_median_by_genre.get((country, genre))
+        if exact is not None:
+            return exact, f"{genre} apps in the '{country}' store"
+
+        same_country = self.dangerous_median_by_country.get(country)
+        if same_country is not None:
+            return same_country, f"all '{country}' store apps in the corpus"
+
+        return self.dangerous_median_overall, "all apps in the corpus, across regions"
 
 
 def _dangerous_count(app: ScrapedApp) -> int:
@@ -295,6 +362,110 @@ def sharing_breadth(app: ScrapedApp, _: CorpusBaseline) -> Iterator[Concern]:
             title=f"Shares {len(shared)} different data types with third parties",
             detail="Unusually broad disclosure -- most apps in the corpus share none.",
             evidence=sorted(_types(shared)),
+        )
+
+
+# --------------------------------------------------------------------------
+# Rules: declared purpose
+#
+# These are the rules the base scraper couldn't support at all. "Shares your
+# precise location" and "shares your precise location SO IT CAN BE ADVERTISED
+# AGAINST" are different claims, and only the second is hard to defend as
+# necessary -- so purpose is what separates a finding from a non-finding, not
+# just extra colour on one.
+# --------------------------------------------------------------------------
+
+
+def _for_purpose(entries: Iterable, purpose: str) -> list:
+    return [e for e in entries if e.has_purpose(purpose)]
+
+
+@rule
+def shares_sensitive_for_advertising(app: ScrapedApp, _: CorpusBaseline) -> Iterator[Concern]:
+    hits = {
+        e.data_type
+        for e in _for_purpose(_shared(app), PURPOSE_ADVERTISING)
+        if e.data_type in SENSITIVE_TYPES
+    }
+    if hits:
+        yield Concern(
+            code="shares_sensitive_for_advertising",
+            category=ConcernCategory.SHARING,
+            severity=Severity.CRITICAL,
+            title="Shares sensitive data with third parties for advertising",
+            detail=(
+                f"Discloses {_fmt(hits)} to other companies with advertising or "
+                "marketing named as a purpose. This is not data the app needs to "
+                "function -- it is the product being sold."
+            ),
+            evidence=sorted(hits),
+        )
+
+
+@rule
+def collects_sensitive_for_advertising(app: ScrapedApp, _: CorpusBaseline) -> Iterator[Concern]:
+    hits = {
+        e.data_type
+        for e in _for_purpose(_collected(app), PURPOSE_ADVERTISING)
+        if e.data_type in SENSITIVE_TYPES
+    }
+    if hits:
+        yield Concern(
+            code="collects_sensitive_for_advertising",
+            category=ConcernCategory.SENSITIVE_DATA,
+            severity=Severity.HIGH,
+            title="Uses sensitive data for advertising",
+            detail=(
+                f"Collects {_fmt(hits)} with advertising or marketing named as a "
+                "purpose, rather than only to make the app work."
+            ),
+            evidence=sorted(hits),
+        )
+
+
+@rule
+def mandatory_sensitive_data(app: ScrapedApp, _: CorpusBaseline) -> Iterator[Concern]:
+    """
+    Sensitive data the developer explicitly marked as NOT optional.
+
+    is_optional is tri-state, and this rule deliberately fires only on an
+    explicit False. A None means the purpose panel was never resolved, and
+    treating that as "mandatory" would manufacture a finding out of a gap in
+    our own scrape.
+    """
+    hits = {
+        e.data_type
+        for e in app.data_safety
+        if e.is_optional is False and e.data_type in SENSITIVE_TYPES
+    }
+    if len(hits) >= 3:
+        yield Concern(
+            code="mandatory_sensitive_data",
+            category=ConcernCategory.SENSITIVE_DATA,
+            severity=Severity.MEDIUM,
+            title=f"Requires {len(hits)} kinds of sensitive data with no opt-out",
+            detail=(
+                f"{_fmt(hits)} are all marked as required rather than optional, so "
+                "there is no way to use the app while declining them."
+            ),
+            evidence=sorted(hits),
+        )
+
+
+@rule
+def advertising_purpose_breadth(app: ScrapedApp, _: CorpusBaseline) -> Iterator[Concern]:
+    hits = {e.data_type for e in _for_purpose(app.data_safety, PURPOSE_ADVERTISING)}
+    if len(hits) >= 8:
+        yield Concern(
+            code="advertising_purpose_breadth",
+            category=ConcernCategory.SHARING,
+            severity=Severity.MEDIUM,
+            title=f"Uses {len(hits)} different data types for advertising",
+            detail=(
+                "Advertising is named as a purpose across an unusually wide slice of "
+                "what this app collects."
+            ),
+            evidence=sorted(hits),
         )
 
 
@@ -493,7 +664,9 @@ def excessive_permissions_for_peers(app: ScrapedApp, baseline: CorpusBaseline) -
     needing location is not a finding. Compare against apps of the same genre.
     """
     dangerous = _dangerous_count(app)
-    expected, compared_to = baseline.expected_dangerous(app.metadata.category)
+    expected, compared_to = baseline.expected_dangerous(
+        app.metadata.category, app.metadata.country
+    )
     if expected <= 0:
         return
 
@@ -548,15 +721,27 @@ def evaluate_app(app: ScrapedApp, baseline: CorpusBaseline) -> AppAssessment:
         package_id=app.metadata.package_id,
         title=app.metadata.title,
         store_category=app.metadata.category,
+        country=app.metadata.country,
         concerns=concerns,
     )
 
 
-def evaluate_corpus(apps: Optional[list[ScrapedApp]] = None) -> list[AppAssessment]:
-    """Assess every app, ranked worst-first."""
+def evaluate_corpus(
+    apps: Optional[list[ScrapedApp]] = None,
+    country: Optional[str] = None,
+) -> list[AppAssessment]:
+    """
+    Assess every app, ranked worst-first.
+
+    Filtering by country happens BEFORE the baseline is built, so a
+    single-region view compares apps only against peers from that same store.
+    """
     if apps is None:
         from scraper import storage
         apps = storage.get_latest_snapshots()
+
+    if country is not None:
+        apps = [a for a in apps if a.metadata.country == country]
 
     baseline = CorpusBaseline.build(apps)
     assessments = [evaluate_app(app, baseline) for app in apps]
@@ -607,11 +792,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--category", help="Only show concerns in one category, e.g. 'Third-party sharing'."
     )
+    parser.add_argument(
+        "--country",
+        help="Only assess apps scraped from this store region, e.g. 'in'. "
+             "Peer baselines are rebuilt from just that region.",
+    )
+    parser.add_argument(
+        "--html",
+        metavar="PATH",
+        help="Write a standalone HTML report to PATH instead of printing.",
+    )
     args = parser.parse_args(argv)
 
-    assessments = evaluate_corpus()
+    assessments = evaluate_corpus(country=args.country)
     if not assessments:
-        print("no apps in the database -- run: python -m scraper.run_scraper")
+        if args.country:
+            print(f"no apps scraped from region '{args.country}'")
+        else:
+            print("no apps in the database -- run: python -m scraper.run_scraper")
         return 1
 
     if args.category:
@@ -626,6 +824,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 package_id=a.package_id,
                 title=a.title,
                 store_category=a.store_category,
+                country=a.country,
                 concerns=[c for c in a.concerns if c.category is target],
             )
             for a in assessments
@@ -634,6 +833,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             (a for a in assessments if a.concerns),
             key=lambda a: (-a.points, a.title),
         )
+
+    if args.html:
+        from engine.report import write_report
+
+        path = write_report(assessments, args.html, region=args.country)
+        print(f"wrote {path}")
+        return 0
 
     if args.app:
         match = next((a for a in assessments if a.package_id == args.app), None)

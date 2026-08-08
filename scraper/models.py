@@ -5,10 +5,15 @@ These define the shape of data we scrape and store — every other file
 """
 
 from __future__ import annotations
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 from pydantic import BaseModel, Field
+
+
+def _utcnow() -> datetime:
+    """Naive UTC. Mirrors storage._utcnow so both layers agree on the convention."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class PermissionEntry(BaseModel):
@@ -40,13 +45,45 @@ class DataSafetyCategory(str, Enum):
     OTHER = "other"
 
 
+# Separator for the joined `purpose` string. A pipe can't appear inside any
+# name in Google's purpose vocabulary, so the join is losslessly reversible --
+# which a comma would NOT be: "Fraud prevention, security, and compliance" is
+# a single purpose containing two commas of its own.
+PURPOSE_SEPARATOR = " | "
+
+
 class DataSafetyEntry(BaseModel):
     """One disclosed data-collection item from the Play Store Data Safety modal."""
     category: DataSafetyCategory
     data_type: str = Field(..., description="Specific data type disclosed, e.g. 'Precise location'")
-    purpose: Optional[str] = Field(None, description="Stated purpose, e.g. 'App functionality', 'Analytics'")
+    purpose: Optional[str] = Field(
+        None,
+        description=(
+            "Stated purposes, joined by PURPOSE_SEPARATOR, e.g. "
+            "'App functionality | Analytics'. None means the purpose panel "
+            "was never read -- not that no purpose was declared."
+        ),
+    )
     is_shared: bool = Field(default=False, description="Shared with third parties, not just collected")
-    is_optional: bool = Field(default=False, description="Whether the user can opt out")
+    # Tri-state, for the same reason as SecurityPractices below: None means we
+    # never resolved optionality for this row, which is NOT the same as the
+    # developer declaring the data mandatory. Collapsing the two into a plain
+    # bool would let "we didn't look" masquerade as a scraped fact.
+    is_optional: Optional[bool] = Field(
+        None,
+        description="True: marked 'Optional'. False: declared required. None: not resolved.",
+    )
+
+    @property
+    def purposes(self) -> list[str]:
+        """The purpose string split back into individual purposes."""
+        if not self.purpose:
+            return []
+        return [p for p in self.purpose.split(PURPOSE_SEPARATOR) if p]
+
+    def has_purpose(self, purpose: str) -> bool:
+        """Exact-match test against one declared purpose."""
+        return purpose in self.purposes
 
 
 class SecurityPractices(BaseModel):
@@ -100,4 +137,4 @@ class ScrapedApp(BaseModel):
     )
     security_practices: SecurityPractices = Field(default_factory=SecurityPractices)
 
-    scraped_at: datetime = Field(default_factory=datetime.utcnow)
+    scraped_at: datetime = Field(default_factory=_utcnow)
