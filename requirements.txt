@@ -1,0 +1,8 @@
+google-play-scraper==1.2.7
+playwright==1.61.0
+pydantic==2.13.4
+SQLAlchemy==2.0.51
+tenacity==9.1.4
+
+# Only needed if you point DATABASE_URL at Postgres instead of SQLite.
+psycopg2-binary==2.9.12

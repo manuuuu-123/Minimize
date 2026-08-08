@@ -1,0 +1,10 @@
+venv/
+__pycache__/
+*.py[cod]
+
+# Overwritten on every Data Safety page fetch.
+data_safety_debug.png
+
+.env
+.idea/
+.vscode/

@@ -1,0 +1,51 @@
+package_id,name,category
+com.whatsapp,WhatsApp Messenger,Communication
+com.instagram.android,Instagram,Social
+com.facebook.katana,Facebook,Social
+org.telegram.messenger,Telegram,Communication
+com.snapchat.android,Snapchat,Communication
+in.mohalla.sharechat,ShareChat,Social
+com.truecaller,Truecaller,Communication
+com.google.android.youtube,YouTube,Video Players & Editors
+in.startv.hotstar,JioHotstar,Entertainment
+com.netflix.mediaclient,Netflix,Entertainment
+com.mxtech.videoplayer.ad,MX Player,Video Players & Editors
+com.spotify.music,Spotify,Music & Audio
+com.jio.media.jiobeats,JioSaavn,Music & Audio
+net.one97.paytm,Paytm,Finance
+com.phonepe.app,PhonePe,Finance
+com.google.android.apps.nbu.paisa.user,Google Pay,Finance
+in.org.npci.upiapp,BHIM,Finance
+com.dreamplug.androidapp,CRED,Finance
+com.nextbillion.groww,Groww,Finance
+com.sbi.lotusintouch,YONO SBI,Finance
+in.amazon.mShop.android.shopping,Amazon India,Shopping
+com.flipkart.android,Flipkart,Shopping
+com.myntra.android,Myntra,Shopping
+com.meesho.supply,Meesho,Shopping
+com.fsn.nykaa,Nykaa,Shopping
+com.application.zomato,Zomato,Food & Drink
+in.swiggy.android,Swiggy,Food & Drink
+com.grofers.customerapp,Blinkit,Food & Drink
+com.zeptoconsumerapp,Zepto,Food & Drink
+com.olacabs.customer,Ola,Maps & Navigation
+com.ubercab,Uber,Maps & Navigation
+com.rapido.passenger,Rapido,Maps & Navigation
+com.makemytrip,MakeMyTrip,Travel & Local
+cris.org.in.prs.ima,IRCTC Rail Connect,Travel & Local
+com.byjus.thelearningapp,BYJU'S,Education
+xyz.penpencil.physicswala,PhysicsWallah,Education
+com.healthifyme.basic,Healthify,Health & Fitness
+com.practo.fabric,Practo,Medical
+com.apollo.patientapp,Apollo 247,Medical
+com.pubg.imobile,BGMI,Action
+com.dts.freefiremax,Free Fire MAX,Action
+com.ludo.king,Ludo King,Board
+com.eterno,Dailyhunt,News & Magazines
+com.nis.app,Inshorts,News & Magazines
+naukriApp.appModules.login,Naukri,Business
+com.tinder,Tinder,Dating
+com.olx.southasia,OLX,Shopping
+in.gov.umang.negd.g2c,UMANG,Productivity
+com.digilocker.android,DigiLocker,Productivity
+com.jio.myjio,MyJio,Productivity
