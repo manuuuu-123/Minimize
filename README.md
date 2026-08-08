@@ -36,7 +36,8 @@ Working end to end. The full 50-app seed corpus has been scraped and assessed, i
 | — with purpose + optionality resolved | 967 / 967 |
 | — with advertising named as a purpose | 335 |
 | Rules implemented | 26, across 6 concern categories |
-| Tests | 86, no network required |
+| Tests | 150, no network required |
+| Triage model | ROC-AUC 0.79 ± 0.14 (see [The triage model](#the-triage-model)) |
 
 The corpus is the top ~50 apps in the Indian market — messaging, UPI/fintech, quick-commerce, ride-hailing, ed-tech, health, gaming, and government apps (`data/seed_apps.csv`).
 
@@ -92,11 +93,30 @@ python -m engine.rules --html report.html    # standalone HTML report
 python -m scraper.storage                    # row counts + per-app snapshot summary
 ```
 
+### Corpus statistics
+
+```bash
+python -m engine.aggregate                   # all sections
+python -m engine.aggregate --top 15 --json   # machine-readable
+```
+
+Descriptive statistics over all 50 apps at once — what gets shared most, what advertising reaches, which data is never optional, and which rules fire so often they separate nothing.
+
+### Export the dataset
+
+```bash
+python -m engine.export --json dataset.json
+python -m engine.export --csv-dir dataset/   # apps.csv, disclosures.csv, concerns.csv
+python -m engine.export --json - | jq '.apps[0]'
+```
+
+Three tables at three grains: one row per app, one per disclosure, one per concern. Flattening them into one would either duplicate every app row per disclosure or bury the disclosures in a JSON blob inside a CSV cell.
+
 ### Test
 
 ```bash
 pip install pytest
-python -m pytest                             # 86 tests, no network, ~1s
+python -m pytest                             # 150 tests, no network, ~55s
 ```
 
 The parser fixtures are real text captured from live Play Store pages rather than invented, because the parsers exist to survive Google's actual formatting — a fixture written from memory only proves the parser agrees with its author.
@@ -168,11 +188,18 @@ engine/
   concerns.py             Severity, ConcernCategory, Concern, AppAssessment
   rules.py                The rules themselves + assessment CLI
   report.py               Standalone HTML report
+  aggregate.py            Corpus-wide statistics
+  export.py               JSON / CSV dataset export
+
+ml/
+  features.py             Cheap-pass features (no sklearn import)
+  model.py                Triage model — CV, training, prediction
 
 scripts/
   migrate_purpose_tristate.py   One-off schema migration
 
 tests/                    pytest suite — pure functions, no network
+.github/workflows/ci.yml  tests on 3.12/3.13, ML job, CLI smoke tests
 
 data/
   seed_apps.csv           50-app Indian seed corpus
@@ -243,13 +270,71 @@ Peer comparison requires at least 3 apps in a genre before it means anything. Ba
 
 ---
 
+## The triage model
+
+Scraping an app has two halves with very different costs:
+
+| | | |
+|---|---|---|
+| **cheap** | metadata + permissions | `google-play-scraper`, ~1s, no browser |
+| **costly** | Data Safety disclosures | Playwright, ~6s, a Chromium process |
+
+Only the costly half can raise a CRITICAL concern. So: **from the cheap half alone, can we predict whether the costly half will find anything?** If it can, a 5,000-app scrape stops being a nine-hour job and becomes a cheap pass plus a browser budget spent where it matters.
+
+```bash
+pip install -r requirements-ml.txt
+python -m ml.model evaluate --importance   # cross-validated comparison
+python -m ml.model train                   # evaluate, fit, save
+python -m ml.model predict com.bigbasket.mobileapp
+```
+
+### Why it isn't circular
+
+Features come exclusively from the store listing and the permission manifest. The label comes from the Data Safety page. They're the same two independent accounts the whole project is built on — so the model is doing cross-source prediction, not reading the answer off the question. `ml/features.py` may not touch `data_safety`, `declared_no_collection` or `security_practices`, and a test asserts it: two apps identical on the cheap pass but wildly different on the expensive one must produce byte-identical feature vectors.
+
+### Results, including the one that doesn't work
+
+50 apps is small enough that a single train/test split is close to meaningless — one 10-app fold moves accuracy in 10-point steps. Everything is `RepeatedStratifiedKFold` (5 folds × 10 repeats), reported with standard deviations against a majority-class baseline.
+
+**Target `above_median`** — is the app's rank weight above the corpus median? (24/50 positive)
+
+| model | ROC-AUC | F1 | accuracy |
+|---|---|---|---|
+| baseline (majority) | 0.50 ± 0.00 | 0.00 | 0.52 |
+| logistic regression | 0.62 ± 0.14 | 0.58 | 0.62 |
+| decision tree (depth 3) | 0.66 ± 0.15 | 0.54 | 0.61 |
+| **random forest** | **0.79 ± 0.14** | **0.68** | **0.71** |
+
+**Target `critical`** — does the app have ≥1 CRITICAL concern? (18/50 positive)
+
+Best AUC **0.63 ± 0.17**, and *no model beat the 64% majority-class accuracy*. The error bar reaches 0.50, so this target is **not distinguishable from chance** at n=50. It's kept in the CLI and reported here rather than quietly dropped — a rare-event target on 50 samples failing is the expected outcome, not a surprise.
+
+The default target is `above_median` for that reason, not because it scored better.
+
+### What the model actually learned
+
+```
+genre_commerce               +0.119
+genre_media                  +0.116
+log_installs                 +0.068
+distinct_permission_groups   +0.027
+```
+
+Mostly genre and reach. That's a real signal — the aggregate view independently shows Food & Drink and Shopping at a median of 11 shared data types against 0 for Communication — but it means the model is close to a well-calibrated prior over app categories rather than something that reads an individual listing deeply. Useful for **ordering a scrape queue**; not trustworthy for **skipping apps outright**.
+
+The honest summary: the pipeline is ready and the methodology is sound. The corpus is the bottleneck. Ask again at 500 apps.
+
+---
+
 ## Known gaps
 
-- **No API or UI.** There is now an HTML report (`--html`), but no server, no JSON endpoint and no interactive filtering. The report is a static file.
+- **The snapshot history is still unread.** `storage.py` stores every scrape as an immutable snapshot specifically so *"when did this app start collecting precise location?"* is answerable — and nothing asks it. `get_snapshots()` has no caller outside tests. 153 snapshots exist and only the latest 50 are ever used; 20 of the 50 apps already show changed disclosures across their history. This is the largest unclaimed feature in the project.
+- **`undisclosed_audio_files` fires on 48/50 apps**, so it separates almost nothing. The Microphone → Audio files mapping in `PERMISSION_TO_CATEGORY` is probably too broad. Surfaced automatically by `engine.aggregate`'s uninformative-rule check.
+- **No API or UI.** There is now an HTML report (`--html`), a JSON/CSV export and a statistics CLI, but no server, no endpoint and no interactive filtering.
 - **Still one corpus.** Peer baselines are now computed per `(country, genre)` and the fallback is labelled, so a multi-region corpus is handled correctly — but the seed list is still 50 Indian apps, so in practice every baseline is an Indian one. Scraping a second region is a data task, not a code one.
 - **Purpose coverage depends on a closed vocabulary.** The panel parser recognises Google's seven published purposes. If Google adds an eighth, affected rows keep `purpose=NULL` rather than guessing, and the scrape prints a per-app `purpose(s) unresolved` warning plus a run-level total — but nothing fails loudly the way a category-label rename does.
 - **Snapshot timestamps assume a fine-grained clock.** `snapshots` carries `UNIQUE(package_id, scraped_at)` to reject a re-scrape at the identical instant, and `datetime.now()` only advances every ~15.6ms on Windows. Two saves of the same app inside that window raise `IntegrityError`. Harmless at the default 2s delay; worth knowing before adding parallelism.
-- **No CI.** The suite runs locally only.
+- **CI has never run.** The workflow is committed but GitHub Actions won't have executed it until the first push after this change — treat the badge-worthy claim as unverified until it goes green.
 
 ---
 

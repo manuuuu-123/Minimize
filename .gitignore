@@ -18,6 +18,14 @@ data_safety_debug.png
 report.html
 *.report.html
 
+# Trained model artifacts. Binary, and fully reproducible from the corpus via
+# `python -m ml.model train` -- same reasoning as the database.
+ml/artifacts/
+
+# Exported datasets, regenerable via `python -m engine.export`.
+/dataset.json
+/dataset/
+
 # Local machine settings, not project config.
 .claude/settings.local.json
 

@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: tests (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install core dependencies
+        # Deliberately NOT `playwright install chromium`. The suite is
+        # network-free by design, so a browser binary would add ~40s per run
+        # to exercise nothing.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m pytest -v
+
+  ml:
+    name: ML pipeline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-ml.txt
+
+      - name: Install with ML extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-ml.txt
+
+      - name: Run tests including ML
+        # The ML tests skip themselves when scikit-learn is absent, so the
+        # `test` job above stays fast; this job is where they actually run.
+        run: python -m pytest -v
+
+  lint:
+    name: import + CLI smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Every module imports cleanly
+        run: |
+          python -c "import scraper.models, scraper.storage, scraper.metadata_scraper"
+          python -c "import scraper.data_safety_scraper, scraper.run_scraper"
+          python -c "import engine.concerns, engine.rules, engine.report"
+          python -c "import engine.export, engine.aggregate"
+
+      - name: CLIs respond to --help
+        # Catches argparse wiring breakage without needing a database.
+        run: |
+          python -m scraper.run_scraper --help > /dev/null
+          python -m engine.rules --help > /dev/null
+          python -m engine.export --help > /dev/null
+          python -m engine.aggregate --help > /dev/null
+
+      - name: Rule engine exits cleanly on an empty database
+        run: |
+          set +e
+          DATABASE_URL="sqlite:///${RUNNER_TEMP}/empty.db" python -m engine.rules
+          test $? -eq 1 || (echo "expected exit 1 on empty db" && exit 1)

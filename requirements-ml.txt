@@ -1,0 +1,11 @@
+# Optional -- only needed for the `ml/` package.
+#
+# Kept out of requirements.txt so the scraper and rule engine, which are the
+# actual product, install without pulling ~200MB of numeric libraries. The ML
+# tests skip themselves when these are absent.
+#
+#     pip install -r requirements-ml.txt
+
+scikit-learn==1.9.0
+numpy==2.4.6
+# joblib ships with scikit-learn and is used for model persistence.
