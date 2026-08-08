@@ -189,3 +189,5 @@ Peer comparison requires at least 3 apps in a genre before it means anything; be
 ## A note on scope
 
 Minimize reports what apps **declare** — in their permission manifests and their own Data Safety submissions. It does not inspect network traffic or decompile APKs, so it cannot prove what an app actually does at runtime. What it can do is hold each app's two public accounts of itself side by side and show where they don't agree.
+
+just checking to see how the flow works for now!
